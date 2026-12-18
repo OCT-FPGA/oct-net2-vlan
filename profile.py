@@ -1,150 +1,292 @@
-"""OCT Alveo U280 profile with post-boot script
+"""OCT Alveo U280 profile with dynamic VLAN assignment.
+
+Two hosts with two U280 FPGAs.
+
+VLAN A       - Host A NIC to FPGA A eth0
+Transit VLAN - FPGA A eth1 to FPGA B eth1
+VLAN B       - FPGA B eth0 to Host B NIC
+
+CloudLab dynamically allocates all three VLAN IDs.
 """
 
-# Import the Portal object.
 import geni.portal as portal
-# Import the ProtoGENI library.
 import geni.rspec.pg as pg
-# We use the URN library below.
-import geni.urn as urn
-# Emulab extension
 import geni.rspec.emulab
 
-# Create a portal context.
+# Create portal context and request
 pc = portal.Context()
-
-# Create a Request object to start building the RSpec.
 request = pc.makeRequestRSpec()
 
-# Pick your image.
-imageList = [('urn:publicid:IDN+emulab.net+image+emulab-ops//UBUNTU22-64-STD', 'UBUNTU 22.04'),
-             ('urn:publicid:IDN+emulab.net+image+emulab-ops//UBUNTU20-64-STD', 'UBUNTU 20.04')] 
+# UMass cluster
+umass = "urn:publicid:IDN+cloudlab.umass.edu+authority+cm"
 
-workflow = ['Vitis', 'Vivado']
+# Nodes with an additional 100G interface
+nodes_100g = ["pc160", "pc161", "pc162", "pc163"]
 
-toolVersion = ['2023.2', '2023.1'] 
+# Supported operating systems
+images = [
+    (
+        "urn:publicid:IDN+emulab.net+image+emulab-ops//UBUNTU22-64-STD",
+        "Ubuntu 22.04"
+    ),
+    (
+        "urn:publicid:IDN+emulab.net+image+emulab-ops//UBUNTU20-64-STD",
+        "Ubuntu 20.04"
+    ),
+]
 
-pc.defineParameter("nodes","List of nodes",
-                   portal.ParameterType.STRING,"",
-                   longDescription="Comma-separated list of nodes (e.g., pc151,pc153). Please check the list of available nodes within the Mass cluster at https://www.cloudlab.us/cluster-status.php before you specify the nodes.")
-                   
-pc.defineParameter("workflow", "Workflow",
-                   portal.ParameterType.STRING,
-                   workflow[0], workflow,
-                   longDescription="For Vitis application acceleration workflow, select Vitis. For traditional workflow, select Vivado.")   
+workflows = ["Vitis", "Vivado"]
+versions = ["2023.2", "2023.1"]
 
-pc.defineParameter("toolVersion", "Tool Version",
-                   portal.ParameterType.STRING,
-                   toolVersion[0], toolVersion,
-                   longDescription="Select a tool version. It is recommended to use the latest version for the deployment workflow. For more information, visit https://www.xilinx.com/products/boards-and-kits/alveo/u280.html#gettingStarted")   
+# Node selection
+pc.defineParameter(
+    "nodes",
+    "List of nodes",
+    portal.ParameterType.STRING,
+    "pc162,pc163",
+    longDescription=(
+        "Enter two distinct available UMass U280 hosts separated "
+        "by a comma. The first node is A and the second node is B."
+    )
+)
 
-pc.defineParameter("osImage", "Select Image",
-                   portal.ParameterType.IMAGE,
-                   imageList[0], imageList,
-                   longDescription="Supported operating systems are Ubuntu and CentOS.")  
+# FPGA workflow
+pc.defineParameter(
+    "workflow",
+    "Workflow",
+    portal.ParameterType.STRING,
+    workflows[0],
+    workflows,
+    longDescription=(
+        "Select Vitis for application acceleration or Vivado "
+        "for the traditional workflow."
+    )
+)
 
-pc.defineParameter("remoteDesktop", "Remote Desktop Access",
-                   portal.ParameterType.BOOLEAN, False,
-                   advanced=False,
-                   longDescription="Enable remote desktop access by installing GNOME desktop and VNC server.")
+# Tool version
+pc.defineParameter(
+    "toolVersion",
+    "Tool Version",
+    portal.ParameterType.STRING,
+    versions[0],
+    versions
+)
 
-# Optional ephemeral blockstore
-pc.defineParameter("tempFileSystemSize", "Temporary Filesystem Size",
-                   portal.ParameterType.INTEGER, 0,advanced=True,
-                   longDescription="The size in GB of a temporary file system to mount on each of your " +
-                   "nodes. Temporary means that they are deleted when your experiment is terminated. " +
-                   "The images provided by the system have small root partitions, so use this option " +
-                   "if you expect you will need more space to build your software packages or store " +
-                   "temporary files.")
-# Instead of a size, ask for all available space. 
-pc.defineParameter("tempFileSystemMax",  "Temp Filesystem Max Space",
-                    portal.ParameterType.BOOLEAN, False,
-                    advanced=True,
-                    longDescription="Instead of specifying a size for your temporary filesystem, " +
-                    "check this box to allocate all available disk space. Leave the size above as zero.")
+# Operating system
+pc.defineParameter(
+    "osImage",
+    "Select Image",
+    portal.ParameterType.IMAGE,
+    images[0],
+    images
+)
 
-pc.defineParameter("tempFileSystemMount", "Temporary Filesystem Mount Point",
-                   portal.ParameterType.STRING,"/mydata",advanced=True,
-                   longDescription="Mount the temporary file system at this mount point; in general you " +
-                   "you do not need to change this, but we provide the option just in case your software " +
-                   "is finicky.")  
-                   
-# Retrieve the values the user specifies during instantiation.
-params = pc.bindParameters()        
+# Remote desktop
+pc.defineParameter(
+    "remoteDesktop",
+    "Remote Desktop Access",
+    portal.ParameterType.BOOLEAN,
+    False,
+    advanced=False,
+    longDescription="Install GNOME desktop and VNC server."
+)
 
-# Check parameter validity.
-  
+# Optional temporary filesystem
+pc.defineParameter(
+    "tempFileSystemSize",
+    "Temporary Filesystem Size",
+    portal.ParameterType.INTEGER,
+    0,
+    advanced=True,
+    longDescription="Temporary filesystem size in GB on each host."
+)
+
+pc.defineParameter(
+    "tempFileSystemMax",
+    "Temp Filesystem Max Space",
+    portal.ParameterType.BOOLEAN,
+    False,
+    advanced=True,
+    longDescription="Allocate all available temporary disk space."
+)
+
+pc.defineParameter(
+    "tempFileSystemMount",
+    "Temporary Filesystem Mount Point",
+    portal.ParameterType.STRING,
+    "/mydata",
+    advanced=True
+)
+
+# Retrieve experiment parameters
+params = pc.bindParameters()
+
+nodes = [name.strip() for name in params.nodes.split(",")]
+
+# Validate node selection
+if (
+    len(nodes) != 2
+    or nodes[0] == nodes[1]
+    or any(
+        not name.startswith("pc") or not name[2:].isdigit()
+        for name in nodes
+    )
+):
+    pc.reportError(
+        portal.ParameterError(
+            "Enter two different UMass host names, for example pc162,pc163.",
+            ["nodes"]
+        )
+    )
+
+if params.tempFileSystemSize < 0:
+    pc.reportError(
+        portal.ParameterError(
+            "Temporary filesystem size must be zero or greater.",
+            ["tempFileSystemSize"]
+        )
+    )
+
 pc.verifyParameters()
 
-lan = request.LAN()
-lan.best_effort = True
-nodeList = params.nodes.split(',')
-i = 0
-for nodeName in nodeList:
-    host = request.RawPC(nodeName)
-    # UMass cluster
-    host.component_manager_id = "urn:publicid:IDN+cloudlab.umass.edu+authority+cm"
-    # Assign to the node hosting the FPGA.
-    host.component_id = nodeName
+# ---------------------------------------------------------
+# VLAN configuration
+# ---------------------------------------------------------
+
+# Host A NIC <-> FPGA A eth0
+host_a = request.LAN("link_vlan_host_a")
+
+# FPGA A eth1 <-> FPGA B eth1
+transit = request.LAN("link_vlan_transit")
+
+# FPGA B eth0 <-> Host B NIC
+host_b = request.LAN("link_vlan_host_b")
+
+# CloudLab dynamically assigns the VLAN IDs.
+# No setVlanTag() calls are required.
+
+for lan in (host_a, transit, host_b):
+    lan.vlan_tagging = True
+    lan.link_multiplexing = True
+    lan.best_effort = True
+
+
+# ---------------------------------------------------------
+# Helper to create and attach an interface
+# ---------------------------------------------------------
+
+def attach(node, port, lan, octet):
+    iface = node.addInterface()
+    iface.component_id = port
+
+    iface.addAddress(
+        pg.IPv4Address(
+            "192.168.40." + str(octet),
+            "255.255.255.0"
+        )
+    )
+
+    lan.addInterface(iface)
+
+
+# ---------------------------------------------------------
+# Create hosts and FPGAs
+# ---------------------------------------------------------
+
+for i, name in enumerate(nodes):
+
+    # Create physical host
+    host = request.RawPC(name)
+    host.component_manager_id = umass
+    host.component_id = name
     host.disk_image = params.osImage
-    
-    # Optional Blockstore
+
+    # Optional blockstore
     if params.tempFileSystemSize > 0 or params.tempFileSystemMax:
-        bs = host.Blockstore(nodeName + "-bs", params.tempFileSystemMount)
+
+        bs = host.Blockstore(
+            name + "-bs",
+            params.tempFileSystemMount
+        )
+
         if params.tempFileSystemMax:
             bs.size = "0GB"
         else:
-            bs.size = str(params.tempFileSystemSize) + "GB"
+            bs.size = "{}GB".format(params.tempFileSystemSize)
+
         bs.placement = "any"
 
-    cmd = "sudo /local/repository/post-boot.sh {} {} {} >> /local/logs/output_log.txt 2>&1".format(params.workflow, params.toolVersion, params.remoteDesktop)
-    host.addService(pg.Execute(shell="bash", command=cmd))
-  
-    # Since we want to create network links to the FPGA, it has its own identity.
-    fpga = request.RawPC("fpga-" + nodeName)
-    # UMass cluster
-    fpga.component_manager_id = "urn:publicid:IDN+cloudlab.umass.edu+authority+cm"
-    # Assign to the fgpa node
-    fpga.component_id = "fpga-" + nodeName
-    # Use the default image for the type of the node selected. 
+    # Existing OCT post-boot script
+    cmd = (
+        "sudo /local/repository/post-boot.sh {} {} {} "
+        ">> /local/logs/output_log.txt 2>&1"
+    ).format(
+        params.workflow,
+        params.toolVersion,
+        params.remoteDesktop
+    )
+
+    host.addService(
+        pg.Execute(shell="bash", command=cmd)
+    )
+
+    # Create FPGA associated with this host
+    fpga = request.RawPC("fpga-" + name)
+    fpga.component_manager_id = umass
+    fpga.component_id = "fpga-" + name
+
     fpga.setUseTypeDefaultImage()
-
-    # Secret sauce.
     fpga.SubNodeOf(host)
-    # Reference the same host eth3 interface from each VLAN link.
-    host_iface2 = host.addInterface()
-    host_iface2.component_id = "eth3"
-    localLink = lanA if i == 0 else lanB
-    localLink.addInterface(host_iface2)
-    lanHostTransit.addInterface(host_iface2)
 
+    # Select the local storage VLAN
+    if i == 0:
+        local_lan = host_a
+    else:
+        local_lan = host_b
 
-    host_iface1 = host.addInterface()
-    host_iface1.component_id = "eth2"
-    host_iface1.addAddress(pg.IPv4Address("192.168.40." + str(i+30), "255.255.255.0")) 
-    fpga_iface1 = fpga.addInterface()
-    fpga_iface1.component_id = "eth0"
-    fpga_iface1.addAddress(pg.IPv4Address("192.168.40." + str(i+10), "255.255.255.0"))
-    fpga_iface2 = fpga.addInterface()
-    fpga_iface2.component_id = "eth1"
-    fpga_iface2.addAddress(pg.IPv4Address("192.168.40." + str(i+20), "255.255.255.0"))
-    
-    lan.addInterface(fpga_iface1)
-    lan.addInterface(fpga_iface2)
-    lan.addInterface(host_iface1)
-  
-    i+=1
-    localLink.addInterface(fpga_iface1)
-    lanHostTransit.addInterface(fpga_iface1)
-    for link in testLinks:
-        link.addInterface(fpga_iface1)
+    # -----------------------------------------------------
+    # Host commodity NIC
+    # -----------------------------------------------------
 
-    fpga_iface2 = fpga.addInterface()
-    fpga_iface2.component_id = "eth1"
-    lanTransit.addInterface(fpga_iface2)
-    lanHostTransit.addInterface(fpga_iface2)
-    for link in testLinks:
-        link.addInterface(fpga_iface2)
+    if name in nodes_100g:
+
+        # 100G commodity NIC
+        attach(
+            host,
+            "eth3",
+            local_lan,
+            50 + i
+        )
+
+    else:
+
+        # 40G commodity NIC
+        attach(
+            host,
+            "eth2",
+            local_lan,
+            30 + i
+        )
+
+    # -----------------------------------------------------
+    # FPGA interfaces
+    # -----------------------------------------------------
+
+    # FPGA eth0 connects to its local storage host
+    attach(
+        fpga,
+        "eth0",
+        local_lan,
+        10 + i
+    )
+
+    # FPGA eth1 connects to the other FPGA
+    attach(
+        fpga,
+        "eth1",
+        transit,
+        20 + i
+    )
 
 # Print Request RSpec
 pc.printRequestRSpec(request)
